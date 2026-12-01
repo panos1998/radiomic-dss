@@ -25,6 +25,8 @@ app.mount("/images", StaticFiles(directory=images_dir), name="images")
 FHIR_URL = os.getenv("FHIR_URL", "http://localhost:8080/fhir")
 client = httpx.Client(timeout=300.0)  # 60 seconds
 origins = [
+    "http://localhost:4200",
+    "http://127.0.0.1:4200",
     "https://4200-firebase-pancreas-dss-1770494409240.cluster-cbeiita7rbe7iuwhvjs5zww2i4.cloudworkstations.dev"
 ]
 
@@ -202,7 +204,8 @@ async def add_patient():
 import os
 from fastapi import UploadFile, File, HTTPException, Body
 import json
-from typing import Optional
+from typing import Optional, List, Literal
+from pydantic import BaseModel
 
 # optional/soft imports so editor/runtime won't fail at import time; functions will raise if actually needed
 import importlib
@@ -550,6 +553,7 @@ def _save_gradcam_image(gradcam_img, original_filename: str, suffix: str = "") -
 def _ensure_radiomics_output_dir(base_stem: str) -> Tuple[str, str]:
     out_dir_name = f"voxel_out_{base_stem}"
     os.makedirs(os.path.join(images_dir, out_dir_name), exist_ok=True)
+    os.chmod(os.path.join(images_dir, out_dir_name), 0o2775)
     out_csv_name = f"results_voxel_{base_stem}.csv"
     return out_dir_name, out_csv_name
 
@@ -621,101 +625,131 @@ def prepare_fhir_observation(probability, gradcam_path, radiomic_features, expla
         "note": [{"text": explanation}]
     }
 
+# Classification is based on the mean score across all submitted slices.
+ASSESSMENT_THRESHOLD = 0.5
+MAX_ASSESSMENT_SLICES = 10
+
 @app.post("/gemini/assessment/")
 async def gemini_assessment(
-    image_file: UploadFile = File(...),
-    patient_id: str = Form(...)
+    image_files: List[UploadFile] = File(...),
+    patient_id: str = Form(...),
 ) -> dict:
-    """
-    Processes a raw CT slice and mask: extracts radiomic features using PyRadiomics container, resizes, infers with CNN,
-    applies GradCAM, stores GradCAM image, calls Gemini for explanation, stores assessment as FHIR Observation.
-    """
-    # Read image bytes directly from UploadFile
-    image_bytes = await image_file.read()
-    print("request t gemini on truck")
-    validity_check = await async_check_input_validity(image_bytes)
-    print("Gemini validity check:", validity_check)
-    print("Gemini response text:", validity_check.get("gemini_response"))
-    if validity_check.get("validity") == "invalid":
-        # _cleanup_paths(image_file.file)  # ensure file is closed and cleaned up
-        return {"error": "Uploaded image is not a valid CT slice.", "gemini_response": validity_check.get("gemini_response")}
-    # Reset file pointer for further use
-    image_file.file.seek(0)
-    temp_image_path = await _save_upload_to_images_dir(image_file)
+    if not 1 <= len(image_files) <= MAX_ASSESSMENT_SLICES:
+        raise HTTPException(status_code=400, detail="Submit between 1 and 10 PNG slices.")
+    if not patient_id.strip():
+        raise HTTPException(status_code=400, detail="A patient ID is required.")
 
-    # Ensure mask is full-image labelmap (all ones) created internally
-    base_img = _prepare_mask_image(temp_image_path)
+    # Gemini image validation and text generation are intentionally disabled.
+    # validity_check = await async_check_input_validity(image_bytes)
+    # gemini_response = await get_gemini_explanation(overlay_path)
+    from io import BytesIO
+    from datetime import datetime, timezone
+    uploads = []
+    for image_file in image_files:
+        data = await image_file.read()
+        try:
+            with Image.open(BytesIO(data)) as image:
+                if image.format != "PNG":
+                    raise ValueError("Not a PNG")
+                image.verify()
+        except Exception:
+            raise HTTPException(status_code=400, detail="All slices must be valid PNG images.")
+        uploads.append(data)
 
-    # Convert PNGs to temporary NRRD files for PyRadiomics CLI
-    base_stem = os.path.splitext(image_file.filename)[0]
-    (
-        nrrd_image_filename,
-        nrrd_mask_filename,
-        nrrd_image_path,
-        nrrd_mask_path,
-    ) = _write_nrrd_pair(base_img, base_stem)
-    print(f"Saved NRRD image to {nrrd_image_path} and mask to {nrrd_mask_path}")
-    # Preprocess and extract radiomic 2D feature map
-    img_array, radiomic_feature_map = preprocess_image(temp_image_path)
-
-    # Input to CNN for inference
-    model_path = _resolve_model_path()
-    if not os.path.exists(model_path):
-        return {"error": f"Model weights not found at {model_path}"}
-    model, probability = infer_with_cnn(img_array, model_path)
-
-    # Calculate GradCAM overlay
-    gradcam_overlay = calculate_gradcam(model, img_array, 0)
-
-    # Save overlayed GradCAM image (used for UI and Gemini)
-    overlay_filename, overlay_path = _save_gradcam_image(gradcam_overlay, image_file.filename, "overlay")
-
-    # Run pyradiomics voxel extraction in container with direct image+mask paths
-    out_dir_name, out_csv_name = _ensure_radiomics_output_dir(base_stem)
-
+    temporary_paths = []
+    overlay_paths = []
+    scores = []
+    saved = False
     try:
-        _ = await _run_pyradiomics(nrrd_image_filename, nrrd_mask_filename, out_csv_name, out_dir_name)
-    except Exception as e:
-        return {"error": f"Failed to run pyradiomics: {e}",
-                "status":"error"}
+        model_path = _resolve_model_path()
+        if not os.path.exists(model_path):
+            raise RuntimeError("Model weights not found.")
+        for data in uploads:
+            stem = uuid4()
+            image_path = os.path.join(images_dir, stem + ".png")
+            temporary_paths.append(image_path)
+            with open(image_path, "wb") as image:
+                image.write(data)
+            base_img = _prepare_mask_image(image_path)
+            nrrd_image, nrrd_mask, image_nrrd_path, mask_nrrd_path = _write_nrrd_pair(base_img, stem)
+            temporary_paths.extend([image_nrrd_path, mask_nrrd_path])
+            img_array, _ = preprocess_image(image_path)
+            model, probability = infer_with_cnn(img_array, model_path)
+            scores.append(probability)
+            # overlay = calculate_gradcam(model, img_array, 0)
+            # overlay_filename, overlay_path = _save_gradcam_image(overlay, stem, "overlay")
+            # overlay_paths.append(overlay_path)
+            out_dir, out_csv = _ensure_radiomics_output_dir(stem)
+            temporary_paths.extend([os.path.join(images_dir, out_dir), os.path.join(images_dir, out_csv)])
+            await _run_pyradiomics(nrrd_image, nrrd_mask, out_csv, out_dir)
 
-    # Reference the radiomics output directory for downstream use
-    radiomic_features = f"/images/{out_dir_name}"
+        mean_score = sum(scores) / len(scores)
+        observation = prepare_fhir_observation(mean_score, "", "", "", patient_ref=f"Patient/{patient_id}")
+        observation.pop("note", None)
+        observation["effectiveDateTime"] = datetime.now(timezone.utc).isoformat()
+        # Grad-CAM components can be restored when heatmaps are re-enabled.
+        # heatmap_components = [{"code": {"text": "GradCAM Path"}, "valueString": "/images/" + os.path.basename(path)} for path in overlay_paths]
+        observation["component"] = [
+            {"code": {"text": "Slice score"}, "valueQuantity": {"value": score, "unit": "probability", "system": "http://unitsofmeasure.org", "code": "1"}}
+            for score in scores
+        ] + [{"code": {"text": "Assessment threshold"}, "valueQuantity": {"value": ASSESSMENT_THRESHOLD, "unit": "probability", "system": "http://unitsofmeasure.org", "code": "1"}}]
+        async with httpx.AsyncClient(timeout=300.0) as fhir_client:
+            response = await fhir_client.post(f"{FHIR_URL}/Observation", json=observation)
+            response.raise_for_status()
+        saved = True
+        return {"status": "success", "result": response.json(), "mean_score": mean_score,
+                "threshold": ASSESSMENT_THRESHOLD, "above_threshold": mean_score >= ASSESSMENT_THRESHOLD,
+                "slice_scores": scores}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Assessment processing failed: {exc}") from exc
+    finally:
+        _cleanup_paths(*temporary_paths)
+        if not saved:
+            _cleanup_paths(*overlay_paths)
 
-    # Send GradCAM overlay to Gemini for AI explanation
-    gemini_response = await get_gemini_explanation(overlay_path)
-    explanation = gemini_response.get("explanation", "No explanation available")
-    # explanation = "test"
-    print(f"Gemini explanation: {explanation}")
-    # print("gemini response", gemini_response)
-    print("patientId", patient_id)
-    # Prepare FHIR object
-    observation = prepare_fhir_observation(probability, f"/images/{overlay_filename}", radiomic_features, explanation, patient_ref=f"Patient/{patient_id or 'example'}")
+class AssessmentFeedback(BaseModel):
+    decision: Literal["agree", "disagree"]
 
-    # Post to FHIR
-    timeout = httpx.Timeout(300.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(f"{FHIR_URL}/Observation", json=observation)
-        if response.status_code not in (200, 201):
-            return {"error": "Failed to create observation", "status": "error"}
 
-    # Clean up
-    print("What iam cleaning up", temp_image_path, nrrd_image_path, nrrd_mask_path, "/app/images/"+out_csv_name,"/app"+radiomic_features)
-    _cleanup_paths(temp_image_path, nrrd_image_path, nrrd_mask_path, "/app/images/"+out_csv_name,"/app"+radiomic_features)
-    print({
-        "probability": probability,
-        "gradcam_path": f"/images/{overlay_filename}",
-        "radiomic_features": radiomic_features,
-        # include radiomic_feature_map info so the variable is used and visible in responses
-        "radiomic_feature_map_shape": getattr(radiomic_feature_map, "shape", None),
-        "gemini_explanation": explanation
-    })
-    
-    return {
-        "status": "success",
-        "result": response.json(),
-    }
-    
+@app.put("/assessments/{observation_id}/feedback")
+async def set_assessment_feedback(observation_id: str, feedback: AssessmentFeedback) -> dict:
+    import re
+    from datetime import datetime, timezone
+
+    if not re.fullmatch(r"[A-Za-z0-9\-.]{1,64}", observation_id):
+        raise HTTPException(status_code=400, detail="Invalid observation ID.")
+    url = f"{FHIR_URL}/Observation/{observation_id}"
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as fhir_client:
+            response = await fhir_client.get(url)
+            if response.status_code == 404:
+                raise HTTPException(status_code=404, detail="Assessment not found.")
+            response.raise_for_status()
+            observation = response.json()
+            if not any(c.get("code") == "12345-6" and c.get("display") == "CT Slice Assessment" for c in observation.get("code", {}).get("coding", [])):
+                raise HTTPException(status_code=400, detail="Observation is not an assessment.")
+            observation["component"] = [c for c in observation.get("component", []) if c.get("code", {}).get("text") != "Human review"]
+            observation["component"].append({
+                "code": {"text": "Human review"},
+                "valueCodeableConcept": {"coding": [{"system": "urn:bme:human-review", "code": feedback.decision}], "text": feedback.decision},
+                "extension": [{"url": "urn:bme:human-review-time", "valueDateTime": datetime.now(timezone.utc).isoformat()}],
+            })
+            version = observation.get("meta", {}).get("versionId")
+            if not version:
+                raise HTTPException(status_code=502, detail="FHIR did not provide an observation version.")
+            updated = await fhir_client.put(url, json=observation, headers={"If-Match": f'W/"{version}"'})
+            if updated.status_code in (409, 412):
+                raise HTTPException(status_code=409, detail="The assessment changed. Reload and try again.")
+            updated.raise_for_status()
+            return {"result": updated.json()}
+    except HTTPException:
+        raise
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="Could not save feedback in FHIR.") from exc
+
+
 @app.post("/assessments")
 async def getPatientAssessments(patient_id: str = Body(...)) -> dict:
     """Fetch all Observations for a given patient from FHIR server.

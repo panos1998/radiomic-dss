@@ -19,6 +19,8 @@ services:
       context: ./back
       dockerfile: Dockerfile
     image: radiomic-back:latest
+    group_add:
+      - "100"
     pull_policy: never
     environment:
       PYRADIO_MODE: ${PYRADIO_MODE:-api}
