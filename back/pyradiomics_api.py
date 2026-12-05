@@ -1,10 +1,21 @@
-from typing import Optional
+import asyncio
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import asynccontextmanager
+from multiprocessing import get_context
 import os
 import subprocess
-from fastapi import FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="PyRadiomics API")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    workers = max(1, int(os.getenv("PYRADIO_STACKED_WORKERS", "2")))
+    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
+        app.state.stacked_pool = pool
+        yield
+
+
+app = FastAPI(title="PyRadiomics API", lifespan=lifespan)
 
 class PyRadiomicsRequest(BaseModel):
     image_path: str = Field(..., description="Path to image file inside container, e.g. /images/1.nrrd")
@@ -77,3 +88,18 @@ async def run_pyradiomics(payload: PyRadiomicsRequest) -> PyRadiomicsResponse:
         stdout=result.stdout,
         stderr=result.stderr,
     )
+
+
+@app.post("/stacked-maps", response_class=Response)
+async def stacked_maps(
+    request: Request,
+    pixels: bytes = Body(..., media_type="application/octet-stream"),
+) -> Response:
+    from stacked_maps import IMAGE_SIZE, extract_pixels
+
+    if len(pixels) != IMAGE_SIZE[0] * IMAGE_SIZE[1]:
+        raise HTTPException(422, "Expected a 224 × 224 grayscale slice.")
+    stack = await asyncio.get_running_loop().run_in_executor(
+        request.app.state.stacked_pool, extract_pixels, pixels
+    )
+    return Response(stack, media_type="application/octet-stream")

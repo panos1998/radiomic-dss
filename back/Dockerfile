@@ -1,34 +1,32 @@
 # syntax=docker/dockerfile:1
-FROM python:3.11-slim
+FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=8000
 
-# Install system dependencies
+# The Python dependencies install from wheels on the backend platform.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential gcc libpq-dev curl \
-    libglib2.0-0 libx11-6 libxcb1 libxext6 libxrender1 libgl1 \
+    curl libglib2.0-0 libgomp1 \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Copy application code (make local paths available to pip)
-COPY . /app
+COPY requirements.txt /app/requirements.txt
+# Keep inference libraries and discard native extension build headers and symbols.
+RUN --mount=type=tmpfs,target=/tmp,size=600000000 \
+    apt-get update && apt-get install -y --no-install-recommends binutils \
+    && pip install --no-cache-dir --no-compile -r /app/requirements.txt \
+    && strip --strip-unneeded /usr/local/lib/python3.12/site-packages/tensorflow/libtensorflow_*.so.2 \
+    && rm -rf /usr/local/lib/python3.12/site-packages/tensorflow/include \
+    && apt-get purge -y --auto-remove binutils \
+    && rm -rf /var/lib/apt/lists/*
 
-# Install Python dependencies
-RUN pip install --upgrade pip setuptools wheel \
-  # install numpy/versioneer first because some packages (e.g. pyradiomics) need them at build time
-  && pip install --no-cache-dir numpy versioneer \
-  # disable isolated build environment so the build step can use the preinstalled build deps
-  && pip install --no-cache-dir --no-build-isolation -r /app/requirements.txt
-
-# Create non-root user and fix permissions
-RUN useradd --create-home --shell /bin/bash appuser \
-  && chown -R appuser:appuser /app
+RUN useradd --create-home --shell /bin/bash appuser
+COPY --chown=appuser:appuser . /app
 
 USER appuser
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --proxy-headers"]
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT} --proxy-headers"]

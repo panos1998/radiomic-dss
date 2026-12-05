@@ -7,6 +7,8 @@ services:
       context: ./back
       dockerfile: pyradiomics-api.Dockerfile
     image: radiomic-pyradiomics-api:latest
+    environment:
+      PYRADIO_STACKED_WORKERS: ${PYRADIO_STACKED_WORKERS:-2}
     volumes:
       - ./back/images:/images
     ports:
@@ -24,6 +26,7 @@ services:
       PYRADIO_CONTAINER: ${PYRADIO_CONTAINER:-pyradiomics}
       PYRADIO_API_URL: ${PYRADIO_API_URL:-http://pyradiomics-api:8001/run}
       PYRADIO_API_TIMEOUT: ${PYRADIO_API_TIMEOUT:-120}
+      PYRADIO_STACKED_WORKERS: ${PYRADIO_STACKED_WORKERS:-2}
       FHIR_URL: ${FHIR_URL:-http://fhir-hapi:8080/fhir}
       GEMINI_API_KEY: ${GEMINI_API_KEY}
     volumes:

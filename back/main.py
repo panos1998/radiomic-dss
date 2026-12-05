@@ -14,6 +14,11 @@ except Exception:
     requests_unixsocket = None
     _requests = None
 
+from stacked_radiomics import (
+    MAX_STACKED_PNG_BYTES, MODEL_VERSION, SLICE_SHAPE, decode_png_slice, predict_stacks,
+)
+from starlette.concurrency import run_in_threadpool
+
 app = FastAPI()
 
 # Mount the images directory to serve static files
@@ -708,6 +713,97 @@ async def gemini_assessment(
         _cleanup_paths(*temporary_paths)
         if not saved:
             _cleanup_paths(*overlay_paths)
+
+@app.post("/radiomics/stacked/assessment")
+async def stacked_png_assessment(
+    image_files: List[UploadFile] = File(...),
+    patient_id: str = Form(...),
+) -> dict:
+    from datetime import datetime, timezone
+    from math import prod
+    import re
+    from PIL import Image as PILImage
+
+    if not re.fullmatch(r"[A-Za-z0-9.-]{1,64}", patient_id):
+        raise HTTPException(422, "A valid patient ID is required.")
+    if not 1 <= len(image_files) <= MAX_ASSESSMENT_SLICES:
+        raise HTTPException(422, "Submit between 1 and 10 PNG slices.")
+    if any(upload.size is not None and upload.size > MAX_STACKED_PNG_BYTES for upload in image_files):
+        raise HTTPException(413, "Each PNG slice must be 16 MiB or smaller.")
+
+    legacy_url = os.getenv("PYRADIO_API_URL", "http://localhost:8001/run")
+    maps_url = os.getenv("PYRADIO_STACKED_URL", legacy_url.rstrip("/").rsplit("/", 1)[0] + "/stacked-maps")
+    timeout = float(os.getenv("PYRADIO_STACKED_TIMEOUT", "300"))
+    slices = []
+    for index, upload in enumerate(image_files, start=1):
+        png = await upload.read(MAX_STACKED_PNG_BYTES + 1)
+        if len(png) > MAX_STACKED_PNG_BYTES:
+            raise HTTPException(413, f"Slice {index} exceeds the 16 MiB limit.")
+        try:
+            slices.append(await run_in_threadpool(decode_png_slice, png))
+        except (OSError, ValueError, SyntaxError, PILImage.DecompressionBombError) as exc:
+            raise HTTPException(422, f"Slice {index} must be a valid single-frame PNG within the size limits.") from exc
+
+    from asyncio import Semaphore, gather
+
+    workers = max(1, int(os.getenv("PYRADIO_STACKED_WORKERS", "2")))
+    slots = Semaphore(workers)
+    stack_size = prod(SLICE_SHAPE)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as extraction_client:
+            async def extract_slice(pixels: bytes) -> bytes:
+                async with slots:
+                    response = await extraction_client.post(
+                        maps_url, content=pixels, headers={"Content-Type": "application/octet-stream"}
+                    )
+                response.raise_for_status()
+                if len(response.content) != stack_size:
+                    raise HTTPException(502, "Radiomics extraction returned an invalid feature stack.")
+                return response.content
+
+            results = await gather(*(extract_slice(pixels) for pixels in slices), return_exceptions=True)
+            stacks = []
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+                stacks.append(result)
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "Radiomics extraction timed out.") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "Could not extract radiomics from the submitted slices.") from exc
+
+    scores, mean_score = await run_in_threadpool(predict_stacks, stacks)
+    observation = prepare_fhir_observation(mean_score, "", "", "", patient_ref=f"Patient/{patient_id}")
+    observation.pop("note", None)
+    observation["effectiveDateTime"] = datetime.now(timezone.utc).isoformat()
+    observation["valueQuantity"] = {"value": mean_score, "system": "http://unitsofmeasure.org", "code": "1"}
+    observation["component"] = [
+        {"code": {"text": "Model version"}, "valueString": MODEL_VERSION},
+        *[
+            {
+                "code": {"text": "Slice score"},
+                "valueQuantity": {"value": score, "system": "http://unitsofmeasure.org", "code": "1"},
+            }
+            for score in scores
+        ],
+    ]
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as fhir_client:
+            result = await fhir_client.post(f"{FHIR_URL}/Observation", json=observation)
+            result.raise_for_status()
+            saved_observation = result.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(502, "Could not save the assessment in FHIR.") from exc
+
+    return {
+        "status": "success",
+        "result": saved_observation,
+        "model_version": MODEL_VERSION,
+        "patient_score": mean_score,
+        "n_slices": len(scores),
+        "slice_scores": scores,
+    }
+
 
 class AssessmentFeedback(BaseModel):
     decision: Literal["agree", "disagree"]
